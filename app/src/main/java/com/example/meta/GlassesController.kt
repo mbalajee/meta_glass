@@ -20,6 +20,10 @@ import com.meta.wearable.dat.core.session.DeviceSession
 import com.meta.wearable.dat.core.session.DeviceSessionState
 import com.meta.wearable.dat.core.types.DatError
 import com.meta.wearable.dat.core.types.DatResult
+import com.meta.wearable.dat.core.types.Device
+import com.meta.wearable.dat.core.types.DeviceCompatibility
+import com.meta.wearable.dat.core.types.DeviceSessionError
+import com.meta.wearable.dat.core.types.LinkState
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.core.types.RegistrationState
@@ -44,6 +48,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -61,10 +67,12 @@ internal data class GlassesState(
     val microphone: Boolean = false,
     val camera: Boolean = false,
     val connected: Boolean = false,
+    val firmwareUpdateRequired: Boolean = false,
     val listening: Boolean = false,
     val handsFree: Boolean = true,
     val recording: Boolean = false,
     val busy: Boolean = false,
+    val weatherPermissionPending: Boolean = false,
     val partial: String = "",
     val error: String? = null,
 )
@@ -72,6 +80,7 @@ internal data class GlassesState(
 internal class GlassesController(private val application: Application) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val store = ConversationStore(application)
+    private val weather = WeatherClient(application)
     private val spokenReply = lazy { SpokenReply(application) }
     private val speaker by spokenReply
     private val stateFlow = MutableStateFlow(GlassesState())
@@ -91,6 +100,7 @@ internal class GlassesController(private val application: Application) {
     private var invocationJob: Job? = null
     private var lastLaunch: Pair<Boolean, Long>? = null
     private var registrationRequest: RegistrationRequest? = null
+    private var weatherPermissionOutcome: Boolean? = null
     val externalRegistration = MutableStateFlow(false)
 
     init {
@@ -140,6 +150,16 @@ internal class GlassesController(private val application: Application) {
                 report("Couldn’t connect the app. ${error.description}")
             }
         }
+        scope.launch {
+            Wearables.devices.collectLatest { ids ->
+                val devices = ids.mapNotNull { Wearables.devicesMetadata[it] }
+                if (devices.isEmpty()) {
+                    updateFirmwareStatus(emptyList())
+                } else {
+                    combine(devices) { it.toList() }.collect(::updateFirmwareStatus)
+                }
+            }
+        }
     }
 
     fun connect(activity: Activity) {
@@ -151,6 +171,22 @@ internal class GlassesController(private val application: Application) {
                 report("Open the Meta AI app and pair your glasses, then try again.", error)
             }
         }
+    }
+
+    fun openFirmwareUpdate(activity: Activity) {
+        Wearables.openFirmwareUpdate(activity).onFailure { error, _ ->
+            report("Couldn’t open glasses updates in Meta AI. ${error.description}")
+        }
+    }
+
+    private fun updateFirmwareStatus(devices: List<Device>) {
+        val connected = devices.filter { it.linkState == LinkState.CONNECTED }
+        val hasCompatibleDevice = connected.any { it.compatibility == DeviceCompatibility.COMPATIBLE }
+        val requiresUpdate = !hasCompatibleDevice &&
+            connected.any { it.compatibility == DeviceCompatibility.DEVICE_UPDATE_REQUIRED }
+        val previouslyRequired = state.value.firmwareUpdateRequired
+        stateFlow.update { it.copy(firmwareUpdateRequired = requiresUpdate) }
+        if (previouslyRequired && hasCompatibleDevice) reconcileListening()
     }
 
     fun handleIntent(intent: Intent) {
@@ -185,6 +221,7 @@ internal class GlassesController(private val application: Application) {
     fun foreground(visible: Boolean) {
         foreground = visible
         if (visible) {
+            continueWeatherRequest()
             if (state.value.registered) scope.launch { refreshPermissions() }
         } else {
             cancelIdleTimer()
@@ -236,6 +273,29 @@ internal class GlassesController(private val application: Application) {
 
     fun command(command: VoiceCommand) = perform(command, transcript = null)
 
+    fun weatherLocationPermissionResult(granted: Boolean) {
+        if (!state.value.weatherPermissionPending) return
+        weatherPermissionOutcome = granted
+        continueWeatherRequest()
+    }
+
+    private fun continueWeatherRequest() {
+        if (!foreground) return
+        val granted = weatherPermissionOutcome ?: return
+        weatherPermissionOutcome = null
+        scope.launch {
+            operation?.join()
+            stateFlow.update { it.copy(weatherPermissionPending = false) }
+            if (granted) {
+                command(VoiceCommand.WEATHER)
+            } else {
+                runOperation("Couldn’t get the weather") {
+                    reply("Allow location access to get your local weather.")
+                }
+            }
+        }
+    }
+
     private suspend fun refreshPermissions() {
         val cameraGranted = permissionGranted(Permission.CAMERA)
         val micGranted = permissionGranted(Permission.MICROPHONE)
@@ -286,7 +346,12 @@ internal class GlassesController(private val application: Application) {
         session?.takeIf { it.state.value == DeviceSessionState.STARTED }?.let { return it }
         check(state.value.registered) { "Connect the app in Meta AI first." }
         closeSession()
-        val current = Wearables.createSession(AutoDeviceSelector()).value("Couldn’t connect to the glasses")
+        val result = Wearables.createSession(AutoDeviceSelector())
+        if (result.errorOrNull() == DeviceSessionError.NO_ELIGIBLE_DEVICE) {
+            updateFirmwareStatus(Wearables.devices.value.mapNotNull { Wearables.devicesMetadata[it]?.value })
+            check(!state.value.firmwareUpdateRequired) { "Update your glasses in Meta AI." }
+        }
+        val current = result.value("Couldn’t connect to the glasses")
         session = current
         sessionJob = scope.launch {
             coroutineScope {
@@ -319,6 +384,7 @@ internal class GlassesController(private val application: Application) {
     private fun reconcileListening() {
         val current = state.value
         if (!foreground || !current.registered || !current.microphone || !current.handsFree ||
+            current.firmwareUpdateRequired || current.weatherPermissionPending ||
             operation != null || speech?.state?.value == SpeechState.STARTED ||
             speech?.state?.value == SpeechState.STARTING ||
             speech?.state?.value == SpeechState.STOPPING
@@ -331,7 +397,7 @@ internal class GlassesController(private val application: Application) {
                 active.start().value("Couldn’t start speech recognition")
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
-                setHandsFree(false)
+                if (!state.value.firmwareUpdateRequired) setHandsFree(false)
                 throw error
             }
         }
@@ -412,6 +478,7 @@ internal class GlassesController(private val application: Application) {
     }
 
     private fun perform(command: VoiceCommand?, transcript: String?) {
+        if (state.value.weatherPermissionPending) return
         runOperation("Couldn’t complete the command") {
             if (transcript != null) {
                 log(
@@ -438,12 +505,26 @@ internal class GlassesController(private val application: Application) {
                     finishRecording()
                     reply("Video saved")
                 }
+                VoiceCommand.WEATHER -> answerWeather()
                 VoiceCommand.STOP_LISTENING -> {
                     log(Direction.APP_TO_GLASSES, EntryType.COMMAND, "Stop listening")
                     setHandsFree(false)
                     reply("Listening stopped")
                 }
             }
+        }
+    }
+
+    private suspend fun answerWeather() {
+        if (!foreground) return
+        if (!weather.hasLocationPermission()) {
+            stateFlow.update { it.copy(weatherPermissionPending = true) }
+            return
+        }
+        try {
+            reply(weather.getLocalWeather().spokenText(), type = EntryType.WEATHER)
+        } catch (error: WeatherUnavailable) {
+            reply(error.message ?: "I couldn’t get the weather. Try again in a moment.")
         }
     }
 
@@ -610,12 +691,12 @@ internal class GlassesController(private val application: Application) {
         stateFlow.update { it.copy(connected = false, listening = false, partial = "") }
     }
 
-    private suspend fun reply(text: String, speak: Boolean = true) {
+    private suspend fun reply(text: String, speak: Boolean = true, type: EntryType = EntryType.REPLY) {
         if (foreground && speak) {
-            log(Direction.APP_TO_GLASSES, EntryType.REPLY, text)
+            log(Direction.APP_TO_GLASSES, type, text)
             speaker.say(text)
         } else {
-            log(Direction.APP, EntryType.REPLY, text)
+            log(Direction.APP, type, text)
         }
     }
 

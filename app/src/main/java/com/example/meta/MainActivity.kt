@@ -19,13 +19,20 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.example.meta.ui.theme.MetaTheme
 import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.types.Permission
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val glasses get() = (application as GlassesApplication).glasses
     private var requestingPermission: Permission? = null
+    private var requestingWeatherLocation = false
 
     private val bluetoothPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -39,10 +46,26 @@ class MainActivity : ComponentActivity() {
         requestingPermission = null
     }
 
+    private val weatherLocation = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        requestingWeatherLocation = false
+        glasses.weatherLocationPermissionResult(granted)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestingPermission = savedInstanceState?.getString("wearablePermission")?.let { name ->
             listOf(Permission.CAMERA, Permission.MICROPHONE).firstOrNull { it.name == name }
+        }
+        requestingWeatherLocation = savedInstanceState?.getBoolean("weatherLocationPermission") == true
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                glasses.state.map { it.weatherPermissionPending }.distinctUntilChanged().collect { pending ->
+                    if (pending && !requestingWeatherLocation) {
+                        requestingWeatherLocation = true
+                        weatherLocation.launch(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    }
+                }
+            }
         }
         if (hasBluetoothPermission()) glasses.initialize()
         if (savedInstanceState == null) glasses.handleIntent(intent)
@@ -56,6 +79,7 @@ class MainActivity : ComponentActivity() {
                     status = status,
                     entries = entries,
                     connect = ::connect,
+                    updateGlasses = { glasses.openFirmwareUpdate(this) },
                     requestPermission = ::requestPermission,
                     listen = {
                         if (status.handsFree) glasses.command(VoiceCommand.STOP_LISTENING)
@@ -112,6 +136,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("wearablePermission", requestingPermission?.name)
+        outState.putBoolean("weatherLocationPermission", requestingWeatherLocation)
         super.onSaveInstanceState(outState)
     }
 

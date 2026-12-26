@@ -51,6 +51,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.meta.wearable.dat.core.types.Permission
@@ -66,6 +72,7 @@ internal fun ConversationScreen(
     status: GlassesState,
     entries: List<ConversationEntry>,
     connect: () -> Unit,
+    updateGlasses: () -> Unit,
     requestPermission: (Permission) -> Unit,
     listen: () -> Unit,
     command: (VoiceCommand) -> Unit,
@@ -73,12 +80,15 @@ internal fun ConversationScreen(
 ) {
     val list = rememberLazyListState()
     var media by remember { mutableStateOf<ConversationEntry?>(null) }
+    val commandInProgress = status.busy || status.weatherPermissionPending
     val activity = when {
+        status.weatherPermissionPending -> "Waiting for location permission"
         status.recording && status.listening -> "Recording · Listening"
         status.recording -> "Recording"
         status.listening -> "Listening"
         status.busy -> "Working…"
         status.registering -> "Connecting to Meta AI…"
+        status.registered && status.firmwareUpdateRequired -> "Glasses update required"
         status.connected -> "Glasses connected"
         status.registered -> "Linked to Meta AI"
         else -> "Glasses disconnected"
@@ -171,9 +181,11 @@ internal fun ConversationScreen(
             ) {
                 if (!status.registered) {
                     Button(onClick = connect, enabled = !status.registering) { Text("Connect glasses") }
+                } else if (status.firmwareUpdateRequired) {
+                    Button(onClick = updateGlasses) { Text("Update glasses") }
                 } else {
                     if (status.microphone) {
-                        Button(onClick = listen, enabled = !status.busy) {
+                        Button(onClick = listen, enabled = !commandInProgress) {
                             Text(if (status.handsFree) "Stop listening" else "Start listening")
                         }
                     } else {
@@ -181,11 +193,11 @@ internal fun ConversationScreen(
                     }
                     if (status.camera) {
                         OutlinedButton(
-                            onClick = { command(VoiceCommand.PHOTO) }, enabled = !status.busy,
+                            onClick = { command(VoiceCommand.PHOTO) }, enabled = !commandInProgress,
                         ) { Text("Photo") }
                         OutlinedButton(
                             onClick = { command(if (status.recording) VoiceCommand.STOP_VIDEO else VoiceCommand.START_VIDEO) },
-                            enabled = !status.busy,
+                            enabled = !commandInProgress,
                         ) { Text(if (status.recording) "Stop video" else "Record video") }
                     } else {
                         OutlinedButton(onClick = { requestPermission(Permission.CAMERA) }) { Text("Allow camera") }
@@ -251,6 +263,20 @@ private fun ConversationItem(entry: ConversationEntry, open: () -> Unit) {
                     }
                 }
                 Text(entry.text, style = MaterialTheme.typography.bodyLarge)
+                if (entry.type == EntryType.WEATHER) {
+                    Text(
+                        buildAnnotatedString {
+                            val linkStyle = TextLinkStyles(style = SpanStyle(textDecoration = TextDecoration.Underline))
+                            append("Summary from ")
+                            withLink(LinkAnnotation.Url("https://open-meteo.com/", linkStyle)) { append("Open-Meteo") }
+                            append(" · ")
+                            withLink(LinkAnnotation.Url("https://creativecommons.org/licenses/by/4.0/", linkStyle)) {
+                                append("CC BY 4.0")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
                 Text(timestamp, style = MaterialTheme.typography.labelSmall)
             }
         }

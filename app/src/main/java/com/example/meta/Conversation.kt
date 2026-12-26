@@ -22,6 +22,7 @@ internal enum class EntryType(val label: String) {
     TRANSCRIPT("Transcript"),
     COMMAND("Command"),
     REPLY("Reply"),
+    WEATHER("Weather"),
     PHOTO("Photo"),
     VIDEO("Video"),
     STATUS("Status"),
@@ -40,6 +41,7 @@ internal enum class VoiceCommand(val label: String) {
     PHOTO("Take a picture"),
     START_VIDEO("Start recording"),
     STOP_VIDEO("Stop recording"),
+    WEATHER("What’s the weather?"),
     STOP_LISTENING("Stop listening");
 
     companion object {
@@ -51,6 +53,11 @@ internal enum class VoiceCommand(val label: String) {
                 "take a picture and add to app", "take a picture and add it to the app" -> PHOTO
                 "start recording", "start video", "start recording video", "record a video" -> START_VIDEO
                 "stop recording", "stop video", "stop recording video", "end recording" -> STOP_VIDEO
+                "weather", "current weather", "what s the weather", "whats the weather",
+                "what is the weather", "how s the weather", "hows the weather",
+                "what s the weather like", "whats the weather like", "what is the weather like",
+                "what s the weather right now", "whats the weather right now", "what is the weather right now",
+                "what s the weather today", "whats the weather today", "what is the weather today" -> WEATHER
                 "stop listening", "end hands free mode" -> STOP_LISTENING
                 else -> null
             }

@@ -16,6 +16,14 @@ class VoiceCommandTest {
     }
 
     @Test
+    fun recognizesWeatherQuestionsWithOrWithoutAnApostrophe() {
+        for (phrase in listOf("What’s the weather?", "Whats the weather?", "What is the weather like?")) {
+            assertEquals(VoiceCommand.WEATHER, VoiceCommand.fromTranscript(phrase))
+        }
+        assertNull(VoiceCommand.fromTranscript("She asked what's the weather."))
+    }
+
+    @Test
     fun hevcParserHandlesConsecutiveStartCodesAndMixedPrefixLengths() {
         val stream = byteArrayOf(
             0, 0, 0, 1, 0, 0, 0, 1, 0x40, 1, 4,
